@@ -1,36 +1,47 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-hunter.py - Pemburu situs ilegal Indonesia (OSINT PASIF) untuk bahan laporan ke Komdigi.
+hunter_live.py - Mode DAEMON: berburu situs ilegal Indonesia terus-menerus (OSINT pasif).
 
-Teknik yang dipakai
-  1. Certificate Transparency (crt.sh)            -> penemuan domain dari sertifikat
-  2. Google dorking via Programmable Search API   -> penemuan domain (butuh API key resmi)
-  3. urlscan.io (filter page.country:ID)          -> penemuan domain + pivot IP
-  4. Shodan (opsional, hash favicon)              -> pivot template yang sama
-  5. File seed / feed NRD (newly registered)      -> penemuan dari sumber eksternal
-  6. DNS resolve + probe HTTP(S) + redirect chain -> validasi hidup/mati
-  7. Klasifikasi konten (judi / pinjol / dewasa)  -> terindikasi ilegal atau tidak
-  8. Skor "asal Indonesia" multi-sinyal           -> TLD .id, bahasa, bank/e-wallet, no. HP, negara IP (RDAP APNIC)
-  9. Ekstraksi identitas bersama + clustering     -> GA/GTM, WhatsApp, Telegram, favicon, redirect
- 10. Pelestarian bukti                            -> HTML, SHA-256, header, timestamp (+ screenshot opsional)
+FILE MANDIRI: modul analisis (dari hunter.py) sudah digabung di dalam file ini. Tidak perlu hunter.py.
 
-Semua metode PASIF: hanya GET halaman publik. Tidak login, tidak deposit, tidak menguji celah.
-Hasil akhir adalah BAHAN TINJAUAN. Wajib diverifikasi manual sebelum dilaporkan ke Komdigi.
+Cara kerja (semua berjalan paralel dan tanpa henti sampai Anda menekan Ctrl+C):
+  PRODUSEN (menemukan kandidat domain baru)
+    - certstream     : aliran sertifikat real-time, disaring kata kunci + pola "merek+angka"
+    - crt.sh         : polling berkala, mengambil sertifikat TERBARU per kata kunci
+    - urlscan.io     : polling berkala (page.country:ID, 2 hari terakhir)
+    - Google dork    : polling berkala via Programmable Search API (opsional)
+    - file seed/NRD  : dipantau, baris baru otomatis diproses
+    - pivot          : redirect, outlink "situs saudara", IP (urlscan), favicon (Shodan)
+    - recheck        : domain yang tadinya mati/DNS gagal dicek ulang berkala
+  KONSUMEN
+    - N worker menganalisis tiap domain (DNS -> HTTP -> klasifikasi -> skor Indonesia -> bukti)
+    - Hasil langsung ditulis REALTIME:
+        result.txt        situs VALID (hidup + terindikasi ilegal + asal Indonesia)
+        valid_urls.txt    hanya URL valid (siap salin)
+        review.txt        perlu tinjauan manual (go.id/ac.id diretas, pinjol, WAF, dll.)
+        invalid.log       tidak valid + alasan (matikan dengan --no-invalid-log)
+        clusters.txt      klaster jaringan operator (diperbarui tiap 30 menit)
+        evidence/<domain> bukti (HTML, header, SHA-256, timestamp)
+    - state.db (SQLite) menyimpan semua domain yang pernah diperiksa, jadi restart tidak
+      melaporkan ulang domain yang sama. Hapus state.db untuk mulai dari nol.
 
 Instalasi
-  pip install requests
-  Opsional: pip install mmh3 tldextract playwright && playwright install chromium
+  pip install requests certstream mmh3 tldextract
 
-Contoh
-  python hunter.py
-  python hunter.py --keywords slot gacor togel --depth 2 --workers 30
-  python hunter.py --seeds kandidat.txt --nrd-file nrd-hari-ini.txt --blocked-file sudah_diblokir.txt
-  python hunter.py --screenshot
+Jalankan
+  python hunter_live.py
+  nohup python hunter_live.py > hunter.log 2>&1 &        # latar belakang
+  python hunter_live.py --workers 40 --seeds kandidat.txt --nrd-file nrd.txt
+  python hunter_live.py --certstream-url ws://127.0.0.1:8080   # certstream self-hosted
 
-Environment variable (semua opsional)
-  URLSCAN_API_KEY, SHODAN_API_KEY, GOOGLE_API_KEY, GOOGLE_CX
+Env opsional: URLSCAN_API_KEY, SHODAN_API_KEY, GOOGLE_API_KEY, GOOGLE_CX
+
+Semua metode PASIF (hanya GET halaman publik). Hasil = bahan tinjauan; verifikasi manual
+sebelum melapor ke Komdigi.
 """
+
+# ===== BAGIAN 1: modul analisis & klasifikasi =====
 import argparse
 import codecs
 import concurrent.futures as cf
@@ -803,6 +814,438 @@ def main():
     v = sum(r["bucket"] == "valid" for r in results)
     rv = sum(r["bucket"] == "review" for r in results)
     log(f"selesai: valid={v} tinjau-manual={rv} tidak-valid={len(results) - v - rv}")
+
+
+# ===== BAGIAN 2: daemon realtime =====
+import argparse
+import datetime as dt
+import json
+import os
+import queue
+import re
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from collections import Counter
+
+H = sys.modules[__name__]   # modul analisis (bagian atas file ini)
+
+BRAND_RE = re.compile(r"^[a-z]{3,14}\d{2,3}\.(?:site|shop|top|xyz|online|click|live|vip|fun|store|icu|cfd|sbs|club|pro|lol|link|cc)$")
+NOISE_HOSTS = ("googleapis", "gstatic", "google", "cloudflare", "jsdelivr", "cdnjs", "bootstrapcdn",
+               "fontawesome", "jquery", "w3.org", "schema.org", "gravatar", "wp.com", "wordpress",
+               "facebook", "twitter", "instagram", "youtube", "tiktok", "whatsapp", "telegram",
+               "apple.com", "microsoft", "amazon", "unpkg", "polyfill", "sentry", "gtag", "doubleclick")
+URL_RE = re.compile(r"https?://([a-z0-9][a-z0-9.-]{2,60}\.[a-z]{2,24})", re.I)
+
+
+def ts():
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg):
+    print(f"[{ts()}] {msg}", file=sys.stderr, flush=True)
+
+
+def blank(host, reason):
+    return {"host": host, "bucket": "invalid", "reason": reason, "category": "", "score": 0,
+            "id_points": 0, "id_signals": [], "ips": [], "country": "", "title": "", "final_url": "",
+            "status": None, "ids": {}, "favicon": "", "evidence": "", "redirect_hosts": [], "matched": []}
+
+
+# ----------------------------------------------------------------------------
+# State bersama
+# ----------------------------------------------------------------------------
+class State:
+    def __init__(self, args):
+        self.args = args
+        self.q = queue.Queue(maxsize=50000)
+        self.pivotq = queue.Queue(maxsize=2000)
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.dblock = threading.Lock()
+        self.fileloc = threading.Lock()
+        self.stats = Counter()
+        self.started = time.time()
+        self.keywords = [k.lower() for k in args.keywords]
+        self.brands = Counter()
+        self.blocked = set()
+        self.urlscan_key = os.getenv("URLSCAN_API_KEY", "")
+        self.shodan_key = os.getenv("SHODAN_API_KEY", "")
+
+        self.db = sqlite3.connect(args.db, check_same_thread=False)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS domains(
+            host TEXT PRIMARY KEY, bucket TEXT, reason TEXT, category TEXT, score INT,
+            first_seen TEXT, last_checked REAL, tries INT DEFAULT 1, source TEXT, data TEXT)""")
+        self.db.commit()
+        self.seen = {r[0] for r in self.db.execute("SELECT host FROM domains")}
+        if args.blocked_file:
+            self.blocked = set(H.src_file(args.blocked_file).keys())
+        log(f"state.db: {len(self.seen)} domain sudah pernah diperiksa")
+
+    def enqueue(self, host, hint=None, source="?"):
+        if not host or self.stop.is_set():
+            return False
+        with self.lock:
+            if host in self.seen or host in self.blocked:
+                return False
+            self.seen.add(host)
+        try:
+            self.q.put_nowait((host, hint, source))
+            self.stats["masuk_antrian"] += 1
+            return True
+        except queue.Full:
+            with self.lock:
+                self.seen.discard(host)
+            return False
+
+    def append(self, path, line):
+        with self.fileloc:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+
+
+# ----------------------------------------------------------------------------
+# Pemrosesan hasil analisis (REALTIME)
+# ----------------------------------------------------------------------------
+def extract_outlinks(S, res):
+    path = os.path.join(S.args.evidence_dir, res["host"], "page.html")
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            html = f.read()
+    except OSError:
+        return []
+    out = []
+    for m in URL_RE.finditer(html):
+        raw = m.group(1).lower()
+        if any(n in raw for n in NOISE_HOSTS):
+            continue
+        h = H.norm_host(raw)
+        if h and h != res["host"] and h not in out:
+            out.append(h)
+        if len(out) >= S.args.max_outlinks:
+            break
+    return out
+
+
+def expand_from_valid(S, res):
+    host = res["host"]
+    for rh in res.get("redirect_hosts", []):
+        S.enqueue(rh, None, f"redirect:{host}")
+    for oh in extract_outlinks(S, res):
+        S.enqueue(oh, None, f"outlink:{host}")
+    # ekspansi kata kunci dari "merek" (huruf sebelum angka), min. 2 domain valid berbeda
+    m = re.match(r"^([a-z]{5,14})\d{2,4}", host)
+    if m:
+        b = m.group(1)
+        with S.lock:
+            S.brands[b] += 1
+            if S.brands[b] >= 2 and b not in S.keywords and len(S.keywords) < 60:
+                S.keywords.append(b)
+                log(f"kata kunci baru dari merek berulang: '{b}'")
+    try:
+        S.pivotq.put_nowait(res)
+    except queue.Full:
+        pass
+
+
+def handle_result(S, res, source):
+    bucket, host = res["bucket"], res["host"]
+    S.stats["dianalisis"] += 1
+    S.stats[bucket] += 1
+    with S.dblock:
+        S.db.execute(
+            """INSERT INTO domains(host,bucket,reason,category,score,first_seen,last_checked,tries,source,data)
+               VALUES(?,?,?,?,?,?,?,1,?,?)
+               ON CONFLICT(host) DO UPDATE SET bucket=excluded.bucket, reason=excluded.reason,
+                 category=excluded.category, score=excluded.score, last_checked=excluded.last_checked,
+                 tries=tries+1, data=excluded.data""",
+            (host, bucket, res["reason"], res["category"], res["score"], ts(), time.time(),
+             source, json.dumps(res, default=str)))
+        S.db.commit()
+
+    a = S.args
+    url = res.get("final_url") or f"http://{host}/"
+    if bucket == "valid":
+        S.append(a.out,
+                 f"[{ts()}] VALID | {url} | kategori={res['category']} | skor={res['score']} | "
+                 f"skorID={res['id_points']} | negaraIP={res['country'] or '-'} | ip={','.join(res['ips'][:2])} | "
+                 f"judul={res['title']} | kata={','.join(res['matched'][:5])} | bukti={res['evidence']} | sumber={source}")
+        S.append(a.valid_urls, url)
+        print(f"[+] VALID  {url}  ({res['category']}, skor {res['score']}) <- {source}", flush=True)
+        expand_from_valid(S, res)
+    elif bucket == "review":
+        S.append(a.review_out, f"[{ts()}] REVIEW | {host} | {res['category'] or '-'} | skor={res['score']} | {res['reason']} | sumber={source}")
+        print(f"[?] REVIEW {host}  ({res['reason'][:60]})", flush=True)
+    elif a.log_invalid:
+        S.append(a.invalid_log, f"[{ts()}] {host} | {res['reason']}")
+
+
+def worker(S):
+    while not S.stop.is_set():
+        try:
+            host, hint, source = S.q.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            res = H.analyze(host, hint, S.args)
+        except Exception as e:
+            res = blank(host, f"error internal: {type(e).__name__}")
+        try:
+            handle_result(S, res, source)
+        except Exception as e:
+            log(f"gagal memproses hasil {host}: {e}")
+
+
+def pivot_worker(S):
+    while not S.stop.is_set():
+        try:
+            res = S.pivotq.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            for h, u in H.pivot([res], S.urlscan_key, S.shodan_key).items():
+                S.enqueue(h, u, f"pivot:{res['host']}")
+        except Exception as e:
+            log(f"pivot error: {e}")
+
+
+# ----------------------------------------------------------------------------
+# Produsen: pollers berkala
+# ----------------------------------------------------------------------------
+def every(S, name, interval, fn):
+    def run():
+        while not S.stop.is_set():
+            try:
+                fn(S)
+            except Exception as e:
+                log(f"[{name}] error: {type(e).__name__}: {e}")
+            S.stop.wait(interval)
+    t = threading.Thread(target=run, name=name, daemon=True)
+    t.start()
+    return t
+
+
+def crtsh_recent(kw, n):
+    for attempt in range(2):
+        try:
+            r = H.SESSION.get("https://crt.sh/", timeout=90, params={
+                "q": f"%{kw}%", "output": "json", "exclude": "expired", "deduplicate": "Y"})
+            if r.status_code == 200:
+                rows = r.json()
+                rows.sort(key=lambda x: x.get("id", 0), reverse=True)   # sertifikat terbaru dulu
+                out = []
+                for row in rows[: n * 3]:
+                    for name in str(row.get("name_value", "")).split("\n"):
+                        h = H.norm_host(name)
+                        if h and h not in out:
+                            out.append(h)
+                return out[:n]
+        except Exception:
+            pass
+        time.sleep(5)
+    return []
+
+
+def poll_crtsh(S):
+    for kw in list(S.keywords):
+        if S.stop.is_set():
+            return
+        hosts = crtsh_recent(kw, S.args.max_per_keyword)
+        new = sum(S.enqueue(h, None, f"crt.sh:{kw}") for h in hosts)
+        log(f"crt.sh '{kw}': {len(hosts)} domain, {new} baru")
+        S.stop.wait(3)
+
+
+def poll_urlscan(S):
+    headers = {"API-Key": S.urlscan_key} if S.urlscan_key else {}
+    for kw in list(S.keywords):
+        if S.stop.is_set():
+            return
+        try:
+            r = H.SESSION.get("https://urlscan.io/api/v1/search/", headers=headers, timeout=30, params={
+                "q": f'page.country:ID AND page.title:"{kw}" AND date:>now-2d', "size": 100})
+            if r.status_code == 200:
+                new = 0
+                for it in r.json().get("results", []):
+                    h = H.norm_host(it.get("page", {}).get("domain", ""))
+                    new += S.enqueue(h, None, f"urlscan:{kw}") if h else 0
+                log(f"urlscan '{kw}': {new} baru")
+            else:
+                log(f"urlscan '{kw}': HTTP {r.status_code}")
+        except Exception as e:
+            log(f"urlscan error: {e}")
+        S.stop.wait(3)
+
+
+def poll_google(S):
+    key, cx = os.getenv("GOOGLE_API_KEY"), os.getenv("GOOGLE_CX")
+    if not (key and cx):
+        return
+    found = H.src_google(H.DEFAULT_DORKS + S.args.dork, key, cx)
+    new = sum(S.enqueue(h, u, "google-dork") for h, u in found.items())
+    log(f"google dork: {new} baru")
+
+
+_file_mtimes = {}
+
+
+def poll_files(S):
+    for path, filt in ((S.args.seeds, False), (S.args.nrd_file, True)):
+        if not path or not os.path.exists(path):
+            continue
+        mt = os.path.getmtime(path)
+        if _file_mtimes.get(path) == mt:
+            continue
+        _file_mtimes[path] = mt
+        found = H.src_file(path, keywords=S.keywords if filt else None)
+        new = sum(S.enqueue(h, u, f"file:{os.path.basename(path)}") for h, u in found.items())
+        log(f"{path}: {new} baru")
+
+
+def suspicious(S, d):
+    return bool(BRAND_RE.match(d)) or any(k in d for k in S.keywords if len(k) >= 4)
+
+
+def run_certstream(S):
+    try:
+        import certstream
+    except ImportError:
+        log("certstream tidak terpasang (pip install certstream) - sumber real-time dilewati")
+        return
+
+    def cb(message, context):
+        if message.get("message_type") != "certificate_update":
+            return
+        for d in message["data"]["leaf_cert"].get("all_domains", []):
+            h = H.norm_host(d)
+            if h and suspicious(S, h):
+                S.enqueue(h, None, "certstream")
+
+    while not S.stop.is_set():
+        try:
+            log(f"certstream terhubung ke {S.args.certstream_url}")
+            certstream.listen_for_events(cb, url=S.args.certstream_url)
+        except Exception as e:
+            log(f"certstream terputus ({type(e).__name__}), mencoba lagi 15 dtk")
+        S.stop.wait(15)
+
+
+def recheck(S):
+    cutoff = time.time() - S.args.recheck_hours * 3600
+    with S.dblock:
+        rows = S.db.execute(
+            """SELECT host FROM domains WHERE bucket='invalid' AND tries<? AND last_checked<?
+               AND (reason LIKE 'DNS%' OR reason LIKE 'tidak dapat diakses%' OR reason LIKE 'HTTP 5%'
+                    OR reason LIKE 'terproteksi%' OR reason LIKE 'parkir%') LIMIT 500""",
+            (S.args.max_tries, cutoff)).fetchall()
+    n = 0
+    for (h,) in rows:
+        with S.lock:
+            S.seen.discard(h)
+        n += S.enqueue(h, None, "recheck")
+    if n:
+        log(f"recheck: {n} domain dijadwalkan ulang")
+
+
+def write_clusters(S):
+    with S.dblock:
+        rows = S.db.execute("SELECT data FROM domains WHERE bucket='valid'").fetchall()
+    results = [json.loads(r[0]) for r in rows]
+    clusters = H.build_clusters(results)
+    with S.fileloc:
+        with open(S.args.clusters, "w", encoding="utf-8") as f:
+            f.write(f"# klaster jaringan operator - diperbarui {ts()} - {len(results)} domain valid\n")
+            for i, (members, shared) in enumerate(clusters, 1):
+                f.write(f"Klaster {i}: {len(members)} domain\n  anggota: {', '.join(members)}\n  pengait: {', '.join(shared[:10])}\n")
+
+
+def print_stats(S):
+    up = int(time.time() - S.started)
+    n = S.stats["dianalisis"]
+    rate = n / max(up / 60, 0.01)
+    log(f"[stat] up={up // 3600}j{up % 3600 // 60:02d}m antrian={S.q.qsize()} dianalisis={n} "
+        f"valid={S.stats['valid']} review={S.stats['review']} invalid={S.stats['invalid']} "
+        f"({rate:.1f}/menit) kata_kunci={len(S.keywords)}")
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def parse_args():
+    ap = argparse.ArgumentParser(description="hunter_live - daemon hunting situs ilegal Indonesia (OSINT pasif)")
+    ap.add_argument("--keywords", nargs="+", default=H.DEFAULT_KEYWORDS)
+    ap.add_argument("--dork", action="append", default=[])
+    ap.add_argument("--seeds")
+    ap.add_argument("--nrd-file")
+    ap.add_argument("--blocked-file")
+    ap.add_argument("--out", default="result.txt")
+    ap.add_argument("--valid-urls", default="valid_urls.txt")
+    ap.add_argument("--review-out", default="review.txt")
+    ap.add_argument("--invalid-log", default="invalid.log")
+    ap.add_argument("--no-invalid-log", dest="log_invalid", action="store_false")
+    ap.add_argument("--clusters", default="clusters.txt")
+    ap.add_argument("--evidence-dir", default="evidence")
+    ap.add_argument("--db", default="state.db")
+    ap.add_argument("--workers", type=int, default=30)
+    ap.add_argument("--timeout", type=int, default=12)
+    ap.add_argument("--min-score", type=int, default=8)
+    ap.add_argument("--min-id", type=int, default=3)
+    ap.add_argument("--max-per-keyword", type=int, default=200)
+    ap.add_argument("--max-outlinks", type=int, default=40)
+    ap.add_argument("--crtsh-interval", type=int, default=900)
+    ap.add_argument("--urlscan-interval", type=int, default=900)
+    ap.add_argument("--google-interval", type=int, default=21600)
+    ap.add_argument("--file-interval", type=int, default=120)
+    ap.add_argument("--recheck-hours", type=int, default=24)
+    ap.add_argument("--max-tries", type=int, default=3)
+    ap.add_argument("--certstream-url", default="wss://certstream.calidog.io")
+    ap.add_argument("--no-certstream", action="store_true")
+    ap.add_argument("--no-crtsh", action="store_true")
+    ap.add_argument("--no-urlscan", action="store_true")
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+    S = State(args)
+    signal.signal(signal.SIGTERM, lambda *a: S.stop.set())
+
+    if not os.path.exists(args.out):
+        S.append(args.out, f"# hunter_live - situs VALID (hidup + terindikasi ilegal + asal Indonesia) - mulai {ts()}")
+
+    for i in range(args.workers):
+        threading.Thread(target=worker, args=(S,), name=f"worker-{i}", daemon=True).start()
+    threading.Thread(target=pivot_worker, args=(S,), name="pivot", daemon=True).start()
+
+    if not args.no_certstream:
+        threading.Thread(target=run_certstream, args=(S,), name="certstream", daemon=True).start()
+    if not args.no_crtsh:
+        every(S, "crtsh", args.crtsh_interval, poll_crtsh)
+    if not args.no_urlscan:
+        every(S, "urlscan", args.urlscan_interval, poll_urlscan)
+    every(S, "google", args.google_interval, poll_google)
+    every(S, "files", args.file_interval, poll_files)
+    every(S, "recheck", 3600, recheck)
+    every(S, "clusters", 1800, write_clusters)
+    every(S, "stats", 60, print_stats)
+
+    log(f"hunter_live berjalan ({args.workers} worker). Hasil valid -> {args.out}. Tekan Ctrl+C untuk berhenti.")
+    try:
+        while not S.stop.is_set():
+            time.sleep(1)
+    except KeyboardInterrupt:
+        log("menghentikan...")
+        S.stop.set()
+    time.sleep(2)
+    try:
+        write_clusters(S)
+    except Exception:
+        pass
+    print_stats(S)
+    S.db.close()
 
 
 if __name__ == "__main__":

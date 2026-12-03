@@ -1,874 +1,808 @@
-import base64
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+hunter.py - Pemburu situs ilegal Indonesia (OSINT PASIF) untuk bahan laporan ke Komdigi.
+
+Teknik yang dipakai
+  1. Certificate Transparency (crt.sh)            -> penemuan domain dari sertifikat
+  2. Google dorking via Programmable Search API   -> penemuan domain (butuh API key resmi)
+  3. urlscan.io (filter page.country:ID)          -> penemuan domain + pivot IP
+  4. Shodan (opsional, hash favicon)              -> pivot template yang sama
+  5. File seed / feed NRD (newly registered)      -> penemuan dari sumber eksternal
+  6. DNS resolve + probe HTTP(S) + redirect chain -> validasi hidup/mati
+  7. Klasifikasi konten (judi / pinjol / dewasa)  -> terindikasi ilegal atau tidak
+  8. Skor "asal Indonesia" multi-sinyal           -> TLD .id, bahasa, bank/e-wallet, no. HP, negara IP (RDAP APNIC)
+  9. Ekstraksi identitas bersama + clustering     -> GA/GTM, WhatsApp, Telegram, favicon, redirect
+ 10. Pelestarian bukti                            -> HTML, SHA-256, header, timestamp (+ screenshot opsional)
+
+Semua metode PASIF: hanya GET halaman publik. Tidak login, tidak deposit, tidak menguji celah.
+Hasil akhir adalah BAHAN TINJAUAN. Wajib diverifikasi manual sebelum dilaporkan ke Komdigi.
+
+Instalasi
+  pip install requests
+  Opsional: pip install mmh3 tldextract playwright && playwright install chromium
+
+Contoh
+  python hunter.py
+  python hunter.py --keywords slot gacor togel --depth 2 --workers 30
+  python hunter.py --seeds kandidat.txt --nrd-file nrd-hari-ini.txt --blocked-file sudah_diblokir.txt
+  python hunter.py --screenshot
+
+Environment variable (semua opsional)
+  URLSCAN_API_KEY, SHODAN_API_KEY, GOOGLE_API_KEY, GOOGLE_CX
+"""
+import argparse
+import codecs
+import concurrent.futures as cf
+import datetime as dt
+import hashlib
+import html as htmllib
+import ipaddress
 import json
 import os
 import re
 import socket
+import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from collections import defaultdict
+from urllib.parse import urlparse, urljoin
 
-import requests
-import urllib3
-from bs4 import BeautifulSoup
-
-OUTPUT_FILE = "result.txt"
-REJECTED_LOG_FILE = "rejected_log.txt"
-
-REQUEST_TIMEOUT = 15
-CT_TIMEOUT = 45
-VERIFY_TIMEOUT = 10
-VERIFY_WORKERS = 12
-
-# Batas maksimal domain pada satu IP saat reverse IP agar tidak menyedot shared hosting / CDN raksasa
-MAX_DOMAINS_PER_IP = 40
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-)
-
-HEADERS = {
-    "User-Agent": USER_AGENT,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-}
-
-IP_REGEX = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
-
-# Karakter non-Latin yang dominan di situs luar negeri (Jepang, Mandarin, Korea, Thai, Arab, Cyrillic)
-FOREIGN_SCRIPT_REGEX = re.compile(
-    r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f\u0600-\u06ff\u0400-\u04ff]"
-)
-
-BLOCKED_DOMAINS = {
-    "bing.com",
-    "www.bing.com",
-    "duckduckgo.com",
-    "html.duckduckgo.com",
-    "google.com",
-    "www.google.com",
-    "yahoo.com",
-    "search.yahoo.com",
-    "blockpage.xlaxiata.id",
-    "internetpositif.id",
-    "trustpositif.kominfo.go.id",
-}
-
-SSL_VERIFY = os.getenv("SSL_VERIFY", "1").strip().lower() not in ("0", "false", "no")
-if not SSL_VERIFY:
+try:
+    import requests
+    import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except ImportError:
+    sys.exit("Modul 'requests' belum terpasang. Jalankan: pip install requests")
 
-PROXY_URL = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or ""
-PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+try:
+    import mmh3
+except ImportError:
+    mmh3 = None
 
-# ==============================================================================
-# DAFTAR KEYWORD TARGET INDONESIA (JUDOL & PENIPUAN/PHISHING)
-# ==============================================================================
-ID_SCAM_KEYWORDS = [
-    # Slot & kasino online Indonesia
-    "slot gacor",
-    "slot gacor hari ini",
-    "slot gacor malam ini",
-    "slot gacor terbaru",
-    "slot gacor gampang menang",
-    "slot gacor 2026",
-    "slot online",
-    "slot online terpercaya",
-    "slot online gampang maxwin",
-    "slot resmi",
-    "slot vip",
-    "slot77",
-    "slot777",
-    "slot88",
-    "slot138",
-    "slot303",
-    "slot5000",
-    "maxwin",
-    "anti rungkad",
-    "anti kalah",
-    "rungkad",
-    "gampang maxwin",
-    "pasti maxwin",
-    "jackpot paus",
-    "jackpot besar",
-    "scatter hitam",
-    "mahjong ways",
-    "mahjong ways 2",
-    "mahjong ways 3",
-    "olympus",
-    "gates of olympus",
-    "kakek zeus",
-    "starlight princess",
-    "sweet bonanza",
-    "bonanza 1000",
-    "wild bounty",
-    "wild bandito",
-    "lucky neko",
-    "koi gate",
-    "aztec gems",
-    "spaceman",
-    "rtp live",
-    "bocoran rtp",
-    "rtp slot gacor",
-    "pola slot",
-    "pola gacor",
-    "pola main",
-    "jam gacor",
-    "jam hoki",
-    "casino online",
-    "live casino",
-    "judi slot",
-    "judi online",
-    "agen judi",
-    "bandar judi",
-    "situs judi",
-    "taruhan bola",
-    "judi bola",
-    "sbobet",
-    "parlay",
-    "mix parlay",
-    "poker online",
-    "dominoqq",
-    "bandarq",
-    "aduq",
-    "capsa susun",
-    "tembak ikan",
-    "sabung ayam",
-    "sv388",
-    # Togel & toto gelap
-    "situs toto",
-    "bandar toto",
-    "toto gelap",
-    "togel online",
-    "bandar togel",
-    "bo togel",
-    "prediksi togel",
-    "syair togel",
-    "colok bebas",
-    "colok jitu",
-    "bbfs",
-    "toto macau",
-    "keluaran togel",
-    "pengeluaran togel",
-    "data sgp",
-    "data hk",
-    "data sdy",
-    # Provider populer di situs judol ID
-    "pragmatic play",
-    "pragmatic",
-    "pg soft",
-    "habanero",
-    "joker123",
-    "joker gaming",
-    "microgaming",
-    "ion casino",
-    "idn poker",
-    "idnslot",
-    "spadegaming",
-    "cq9",
-    "red tiger",
-    "nolimit city",
-    "hacksaw",
-    "playtech",
-    "sexy gaming",
-    "evolution gaming",
-    # Deposit, bonus & ajakan khas ID
-    "deposit pulsa",
-    "deposit pulsa tanpa potongan",
-    "deposit dana",
-    "deposit ovo",
-    "deposit gopay",
-    "deposit linkaja",
-    "deposit qris",
-    "via dana",
-    "via ovo",
-    "via gopay",
-    "via pulsa",
-    "via qris",
-    "min depo",
-    "minimal deposit",
-    "depo 5k",
-    "depo 10k",
-    "depo 20k",
-    "depo 25k",
-    "withdraw cepat",
-    "proses wd",
-    "wd kilat",
-    "anti blokir",
-    "link alternatif",
-    "link resmi",
-    "daftar akun",
-    "daftar sekarang",
-    "daftar vip",
-    "bonus new member",
-    "bonus member baru",
-    "freespin",
-    "free spin",
-    "cashback",
-    "rollingan",
-    "rebate",
-    "turnover",
-    "to kecil",
-    "tanpa to",
-    "tanpa potongan",
-    "garansi kekalahan",
-    # Penipuan / phishing / undian / bansos / e-wallet palsu ID
-    "dana kaget",
-    "klaim dana kaget",
-    "link dana kaget",
-    "klaim saldo",
-    "saldo gratis",
-    "hadiah langsung",
-    "undian berhadiah",
-    "kupon berhadiah",
-    "pemenang undian",
-    "cek bansos",
-    "bantuan sosial",
-    "pkh",
-    "blt",
-    "bpnt",
-    "bantuan langsung tunai",
-    "kartu prakerja",
-    "pendaftaran bansos",
-    "formulir bantuan",
-    "aktivasi rekening",
-    "blokir rekening",
-    "perbarui data",
-    "verifikasi akun",
-    "surat tilang",
-    "tilang elektronik",
-    "etle",
-    "kurir paket",
-    "resi paket",
-    "lowongan kerja palsu",
-    "gaji harian",
-    "tugas like",
-    "komisi harian",
+try:
+    import tldextract
+    _TLD = tldextract.TLDExtract(suffix_list_urls=())
+except Exception:
+    _TLD = None
+
+# ----------------------------------------------------------------------------
+# Konfigurasi
+# ----------------------------------------------------------------------------
+UA = "Mozilla/5.0 (compatible; hunter-osint/1.0; pelaporan-konten-ilegal)"
+MAX_BYTES = 1_500_000
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": UA, "Accept-Language": "id,en;q=0.8"})
+
+DEFAULT_KEYWORDS = ["slot", "gacor", "togel", "maxwin", "judi", "sbobet", "toto", "pinjol"]
+
+DEFAULT_DORKS = [
+    '"slot gacor" site:.id',
+    '"situs togel" site:.id',
+    '"link alternatif" slot site:.id',
+    '"slot gacor" site:go.id',
+    '"slot gacor" site:ac.id',
+    '"judi online" daftar site:co.id',
 ]
 
-# Kata pendek yang wajib dicek dengan word-boundary (\b...\b) agar tidak false positive
-SHORT_WORD_KEYWORDS = ["2d", "3d", "4d", "login", "slot", "togel", "judi", "maxwin", "gacor"]
+HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
+SECOND_LEVEL = {"co.id", "or.id", "web.id", "ac.id", "go.id", "sch.id", "my.id", "biz.id",
+                "net.id", "mil.id", "desa.id", "ponpes.id", "co.uk", "com.au", "com.sg", "com.my"}
+GOV_EDU_SUFFIX = (".go.id", ".ac.id", ".sch.id", ".desa.id", ".mil.id")
+PLATFORM_SUFFIXES = (
+    "blogspot.com", "wordpress.com", "github.io", "netlify.app", "vercel.app", "pages.dev",
+    "workers.dev", "herokuapp.com", "firebaseapp.com", "web.app", "weebly.com", "wixsite.com",
+    "cloudflare.com", "amazonaws.com", "googleusercontent.com", "azurewebsites.net",
+    "google.com", "facebook.com", "youtube.com", "instagram.com", "twitter.com", "x.com",
+    "t.me", "wa.me", "tiktok.com", "medium.com", "gitbook.io", "notion.site",
+)
+BLOCK_PAGE_MARKERS = ("internetpositif", "trustpositif", "uzone.id", "internetbaik",
+                      "internetsehat", "mercusuar")
 
-# Indikator bahasa asing yang sering muncul pada hasil global
-FOREIGN_REJECT_KEYWORDS = [
-    # Vietnam
-    "đăng ký",
-    "đăng nhập",
-    "nhà cái",
-    "thể thao",
-    "nổ hũ",
-    "bắn cá",
-    "xổ số",
-    "khuyến mãi",
-    "hướng dẫn",
-    "cá cược",
-    "sòng bạc",
-    "tài xỉu",
-    "lô đề",
-    "trang chủ",
-    "nạp tiền",
-    "rút tiền",
-    "cược thể thao",
-    # Thailand
-    "สล็อต",
-    "คาสิโน",
-    "บาคาร่า",
-    "แทงบอล",
-    "เว็บตรง",
-    "สมัครสมาชิก",
-    "เข้าสู่ระบบ",
-    "ฝากถอน",
-    "เครดิตฟรี",
-    "ยูฟ่าเบท",
-    # Mandarin (Simplified & Traditional)
-    "赌场",
-    "博彩",
-    "老虎机",
-    "真人娱乐",
-    "体育投注",
-    "彩票",
-    "注册",
-    "登录",
-    "立即开户",
-    "优惠活动",
-    "返水",
-    "棋牌",
-    "賭場",
-    "老虎機",
-    "註冊",
-    "登入",
-    # Melayu / Inggris non-ID spesifik
-    "cuci mata",
-    "pusat tuisyen",
-    "kerajaan malaysia",
-    "bantuan rakyat",
-    "sportsbook",
-    "racebook",
-    "bingo",
-    "sweepstakes",
-    "paylines",
-    "wagering requirements",
-    "welcome bonus",
-    # Jepang / Korea
-    "パチンコ",
-    "スロット",
-    "オンラインカジノ",
-    "会員登録",
-    "ログイン",
-    "카지노",
-    "슬롯",
-    "바카라",
-    "토토",
-    "회원가입",
-    "로그인",
-    # Arab / Rusia / Spanyol / Portugis
-    "رهانات",
-    "كازينو",
-    "سلوتس",
-    "казино",
-    "слоты",
-    "ставки",
-    "регистрация",
-    "apuestas",
-    "tragamonedas",
-    "apostas",
-    "caça-níqueis",
-]
+# --- Kamus klasifikasi -------------------------------------------------------
+CATEGORIES = {
+    "judi_online": {
+        "strong": ["slot gacor", "slot online", "situs slot", "slot88", "slot demo", "togel",
+                   "toto macau", "toto slot", "maxwin", "rtp slot", "judi online", "judi bola",
+                   "judi slot", "sbobet", "casino online", "live casino", "agen judi",
+                   "bandar togel", "bandar judi", "bandar bola", "pragmatic play", "pg soft",
+                   "scatter hitam", "link alternatif", "situs gacor", "sportsbook",
+                   "poker online", "bola tangkas", "sabung ayam", "slot pulsa",
+                   "deposit pulsa", "taruhan bola", "gates of olympus", "starlight princess"],
+        "weak": ["daftar", "login", "deposit", "withdraw", "bonus", "jackpot", "jp", "rtp",
+                 "member baru", "minimal deposit", "dana", "ovo", "gopay", "qris", "wd",
+                 "bet", "promo", "kemenangan", "cuan"],
+    },
+    "pinjol_ilegal (verifikasi izin OJK)": {
+        "strong": ["pinjaman online tanpa jaminan", "tanpa bi checking", "tanpa slik",
+                   "cair 5 menit", "pinjaman cepat cair", "pinjaman tanpa agunan",
+                   "pinjol cepat cair", "tanpa survey", "tanpa survei"],
+        "weak": ["pinjaman", "limit", "tenor", "bunga", "cicilan", "ajukan", "dana tunai", "ktp"],
+    },
+    "konten_dewasa": {
+        "strong": ["bokep", "video bokep", "nonton bokep", "video porno", "bokep indo",
+                   "streaming bokep", "jav sub indo", "video mesum", "bokep viral"],
+        "weak": ["streaming", "download", "terbaru", "viral", "full video", "sub indo", "18+"],
+    },
+}
+NEGATIVE_CUES = ["berita", "ditangkap", "polisi", "bahaya judi", "pemberantasan", "diblokir",
+                 "komdigi", "kominfo", "opini", "artikel", "hukum", "edukasi"]
 
-DEAD_PAGE_PHRASES = [
-    "not found",
-    "404 not found",
-    "this site can't be reached",
-    "err_connection_reset",
-    "domain parked",
-    "buy this domain",
-    "coming soon",
-    "index of /",
-    "internet positif",
-    "situs diblokir",
-]
+ID_STOPWORDS = set("""yang dan untuk dengan di dari ini itu anda kami adalah pada dalam atau akan bisa
+dapat juga tidak ke para sebagai agar karena secara semua paling terbaik terpercaya daftar situs mudah
+cepat gratis kamu saya lebih sudah telah hanya oleh setiap bermain permainan resmi""".split())
+
+BANK_RE = re.compile(r"\brp\.? ?\d|\bbca\b|\bbni\b|\bbri\b|\bmandiri\b|\bcimb\b|\bdanamon\b|"
+                     r"\bpermata\b|\bovo\b|\bgopay\b|\blinkaja\b|\bqris\b|\bdana\b|rupiah", re.I)
+PHONE_RE = re.compile(r"(?:\+62|\b62|\b0)8\d{8,11}\b")
+GA_RE = re.compile(r"\b(G-[A-Z0-9]{6,12}|UA-\d{4,10}-\d{1,2}|GTM-[A-Z0-9]{5,8}|AW-\d{6,12})\b")
+WA_RE = re.compile(r"(?:wa\.me/|api\.whatsapp\.com/send\?phone=|whatsapp\.com/send\?phone=)(\+?\d{8,15})")
+TG_RE = re.compile(r"(?:t\.me|telegram\.me)/([A-Za-z0-9_]{4,32})")
+PARKED_MARKERS = ("domain is for sale", "this domain is parked", "domain ini dijual",
+                  "buy this domain", "domain parking", "sedoparking")
+WAF_MARKERS = ("just a moment", "attention required", "cf-browser-verification", "checking your browser")
 
 
-# ==============================================================================
-# 1. NORMALISASI & VALIDASI FORMAT SESUAI ATURAN LOMBA
-# ==============================================================================
-def is_valid_host(host: str) -> bool:
-    if not host or "." not in host:
-        return False
-    if ":" in host:
-        return False
-    host_only = host.lower().strip(".")
-    if host_only == "localhost" or host_only.endswith(".localhost"):
-        return False
-    if IP_REGEX.match(host_only):
-        return False
-    if host_only in BLOCKED_DOMAINS or host_only.startswith("blockpage."):
-        return False
-    return True
+def log(msg):
+    print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
 
 
-def decode_bing_u_param(u_val: str) -> str:
-    if not u_val:
-        return ""
-    raw = unquote(u_val).strip()
-    if raw.startswith(("http://", "https://")):
-        return raw
+# ----------------------------------------------------------------------------
+# Normalisasi domain
+# ----------------------------------------------------------------------------
+def reg_domain(host):
+    if _TLD:
+        e = _TLD(host)
+        if e.domain and e.suffix:
+            return f"{e.domain}.{e.suffix}"
+        return host
+    parts = host.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in SECOND_LEVEL:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
 
-    b64_part = raw[2:] if raw.startswith("a1") else raw
-    b64_part = b64_part.replace("-", "+").replace("_", "/")
-    padding = (-len(b64_part)) % 4
-    b64_part += "=" * padding
 
+def norm_host(raw):
+    raw = (raw or "").strip().lower()
+    if not raw or raw.startswith("#"):
+        return None
+    if "://" in raw:
+        raw = urlparse(raw).hostname or ""
+    else:
+        raw = raw.split("/")[0]
+    raw = raw.split(":")[0].lstrip("*.").strip(".")
+    if raw.startswith("www."):
+        raw = raw[4:]
+    if not HOST_RE.match(raw) or raw.endswith(PLATFORM_SUFFIXES):
+        return None
+    rd = reg_domain(raw)
+    if rd.endswith(PLATFORM_SUFFIXES):
+        return None
+    return rd
+
+
+# ----------------------------------------------------------------------------
+# Sumber penemuan (discovery)
+# ----------------------------------------------------------------------------
+def src_crtsh(keywords, max_per_kw):
+    found = set()
+    for kw in keywords:
+        data = None
+        for attempt in range(3):
+            try:
+                r = SESSION.get("https://crt.sh/", params={"q": f"%{kw}%", "output": "json"}, timeout=60)
+                if r.status_code == 200:
+                    data = r.json()
+                    break
+            except Exception:
+                pass
+            time.sleep(5 * (attempt + 1))
+        if not data:
+            log(f"crt.sh: tidak ada hasil / timeout untuk '{kw}'")
+            continue
+        names = set()
+        for row in data:
+            for n in str(row.get("name_value", "")).split("\n"):
+                names.add(n)
+            if len(names) >= max_per_kw * 3:
+                break
+        got = {h for h in (norm_host(n) for n in names) if h}
+        log(f"crt.sh '{kw}': {len(got)} domain")
+        found |= set(list(got)[:max_per_kw])
+        time.sleep(2)
+    return {h: None for h in found}
+
+
+def src_urlscan(keywords, api_key):
+    found = {}
+    headers = {"API-Key": api_key} if api_key else {}
+    for kw in keywords:
+        try:
+            r = SESSION.get("https://urlscan.io/api/v1/search/",
+                            params={"q": f'page.country:ID AND page.title:"{kw}"', "size": 100},
+                            headers=headers, timeout=30)
+            if r.status_code != 200:
+                log(f"urlscan '{kw}': HTTP {r.status_code}")
+                continue
+            n = 0
+            for item in r.json().get("results", []):
+                h = norm_host(item.get("page", {}).get("domain", ""))
+                if h:
+                    found[h] = None
+                    n += 1
+            log(f"urlscan '{kw}': {n} domain")
+        except Exception as e:
+            log(f"urlscan error: {e}")
+        time.sleep(2)
+    return found
+
+
+def src_google(dorks, key, cx, pages=2):
+    found = {}
+    if not (key and cx):
+        log("Google dork dilewati (GOOGLE_API_KEY / GOOGLE_CX belum di-set)")
+        return found
+    for d in dorks:
+        for p in range(pages):
+            try:
+                r = SESSION.get("https://www.googleapis.com/customsearch/v1",
+                                params={"key": key, "cx": cx, "q": d, "start": 1 + p * 10, "num": 10},
+                                timeout=30)
+                if r.status_code != 200:
+                    log(f"Google CSE '{d}': HTTP {r.status_code}")
+                    break
+                for it in r.json().get("items", []):
+                    link = it.get("link", "")
+                    h = norm_host(link)
+                    if h:
+                        found.setdefault(h, link)  # simpan URL spesifik (berguna untuk SEO poisoning)
+            except Exception as e:
+                log(f"Google CSE error: {e}")
+                break
+            time.sleep(1)
+    log(f"Google dork: {len(found)} domain")
+    return found
+
+
+def src_file(path, keywords=None):
+    found = {}
     try:
-        decoded = base64.b64decode(b64_part, validate=False).decode("utf-8", errors="ignore").strip()
-        if decoded.startswith(("http://", "https://")):
-            return decoded
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                raw = line.strip()
+                h = norm_host(raw)
+                if not h:
+                    continue
+                if keywords and not any(k in raw.lower() for k in keywords):
+                    continue
+                found[h] = raw if raw.startswith("http") else None
+    except OSError as e:
+        log(f"Gagal membaca {path}: {e}")
+    log(f"{path}: {len(found)} domain")
+    return found
+
+
+# ----------------------------------------------------------------------------
+# Jaringan dasar: DNS, fetch, RDAP
+# ----------------------------------------------------------------------------
+def resolve(host):
+    ips = []
+    try:
+        for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP):
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def is_public(ip):
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+_rdap_cache = {}
+
+
+def ip_country(ip):
+    if ip in _rdap_cache:
+        return _rdap_cache[ip]
+    cc = ""
+    try:
+        r = SESSION.get(f"https://rdap.apnic.net/ip/{ip}", timeout=15)
+        if r.status_code == 200:
+            cc = (r.json().get("country") or "").upper()
+    except Exception:
+        pass
+    _rdap_cache[ip] = cc
+    return cc
+
+
+def fetch(host, timeout, hint_url=None):
+    urls = []
+    if hint_url and hint_url.startswith("http"):
+        urls.append(hint_url)
+    urls += [f"https://{host}/", f"http://{host}/"]
+    last_err = "tidak diketahui"
+    for url in urls:
+        try:
+            r = SESSION.get(url, timeout=timeout, allow_redirects=True, stream=True, verify=False)
+            body = b""
+            for chunk in r.iter_content(65536):
+                body += chunk
+                if len(body) > MAX_BYTES:
+                    break
+            r.close()
+            return r, body, None
+        except Exception as e:
+            last_err = type(e).__name__
+    return None, b"", last_err
+
+
+def decode_body(r, body):
+    enc = r.encoding if r.encoding and r.encoding.lower() != "iso-8859-1" else "utf-8"
+    try:
+        return body.decode(enc, errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
+
+
+def html_to_text(h):
+    h = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", h)
+    h = re.sub(r"(?s)<[^>]+>", " ", h)
+    return re.sub(r"\s+", " ", htmllib.unescape(h)).strip()
+
+
+def get_favicon_hash(base_url, html):
+    if not mmh3:
+        return ""
+    m = re.search(r'<link[^>]+rel=["\'][^"\']*icon[^"\']*["\'][^>]*href=["\']([^"\']+)["\']', html, re.I)
+    fav = urljoin(base_url, m.group(1)) if m else urljoin(base_url, "/favicon.ico")
+    try:
+        r = SESSION.get(fav, timeout=10, verify=False)
+        if r.status_code == 200 and 0 < len(r.content) < 300_000:
+            return str(mmh3.hash(codecs.encode(r.content, "base64")))
     except Exception:
         pass
     return ""
 
 
-def unwrap_redirect_url(raw_url: str) -> str:
-    url = raw_url.strip()
-    if not url:
-        return ""
-    if url.startswith("//"):
-        url = "https:" + url
-    if url.startswith("/"):
-        url = "https://www.bing.com" + url
-
-    try:
-        parsed = urlparse(url)
-        host_lower = (parsed.netloc or "").lower()
-
-        if "bing.com" in host_lower and "/ck/a" in (parsed.path or ""):
-            qs = parse_qs(parsed.query)
-            if "u" in qs and qs["u"]:
-                decoded_u = decode_bing_u_param(qs["u"][0])
-                if decoded_u:
-                    return decoded_u
-
-        qs = parse_qs(parsed.query)
-        for key in ("uddg", "u", "url", "q"):
-            if key in qs and qs[key]:
-                candidate = unquote(qs[key][0]).strip()
-                if candidate.startswith(("http://", "https://")):
-                    return candidate
-                if key == "u":
-                    decoded_u = decode_bing_u_param(candidate)
-                    if decoded_u:
-                        return decoded_u
-    except Exception:
-        pass
-    return url
+# ----------------------------------------------------------------------------
+# Klasifikasi & skor Indonesia
+# ----------------------------------------------------------------------------
+def _compile(words):
+    return [(w, re.compile(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", re.I)) for w in words]
 
 
-def normalize_url(raw_url: str) -> str | None:
-    if not raw_url:
-        return None
-
-    candidate = unwrap_redirect_url(raw_url).strip().strip('"').strip("'")
-    if not candidate:
-        return None
-
-    if not candidate.startswith(("http://", "https://")):
-        candidate = "http://" + candidate
-
-    try:
-        parsed = urlparse(candidate)
-    except Exception:
-        return None
-
-    if parsed.username or parsed.password:
-        return None
-
-    netloc = parsed.netloc or ""
-    if "@" in netloc:
-        netloc = netloc.split("@", 1)[1]
-    if ":" in netloc:
-        return None
-
-    domain = netloc.lower()
-    if domain.startswith("www."):
-        domain = domain[4:]
-
-    if not is_valid_host(domain):
-        return None
-
-    path = (parsed.path or "").rstrip("/")
-    normalized = f"{domain}{path}"
-    if len(normalized) > 300:
-        return None
-
-    return normalized
+_COMPILED = {c: {"strong": _compile(v["strong"]), "weak": _compile(v["weak"])} for c, v in CATEGORIES.items()}
+_NEG = _compile(NEGATIVE_CUES)
 
 
-def load_existing_lines(filepath: str) -> set[str]:
-    existing = set()
-    if os.path.exists(filepath):
-        with open(filepath, "r", encoding="utf-8") as f:
-            for line in f:
-                clean = line.split("\t#", 1)[0].strip()
-                if clean and not clean.startswith("#"):
-                    existing.add(clean)
-    return existing
+def classify(title, text):
+    blob = f"{title} {text[:60000]}"
+    neg = min(3, sum(1 for _, rx in _NEG if rx.search(blob)))
+    best = (None, 0, [])
+    for cat, d in _COMPILED.items():
+        strong = [w for w, rx in d["strong"] if rx.search(blob)]
+        weak = [w for w, rx in d["weak"] if rx.search(blob)]
+        score = 3 * len(strong) + len(weak) - 2 * neg
+        if any(rx.search(title) for w, rx in d["strong"]):
+            score += 3
+        if strong and score > best[1]:
+            best = (cat, score, strong[:8])
+    return best
 
 
-# ==============================================================================
-# 2. HELPER HTTP DENGAN RETRY & BACKOFF
-# ==============================================================================
-def fetch_with_retry(
-    method: str,
-    url: str,
-    max_retries: int = 3,
-    timeout: int = REQUEST_TIMEOUT,
-    base_backoff: int = 4,
-    **kwargs,
-) -> requests.Response | None:
-    kwargs.setdefault("headers", HEADERS)
-    kwargs.setdefault("timeout", timeout)
-    kwargs.setdefault("verify", SSL_VERIFY)
-    if PROXIES:
-        kwargs.setdefault("proxies", PROXIES)
-
-    for attempt in range(1, max_retries + 1):
-        try:
-            resp = requests.request(method, url, **kwargs)
-            if resp.status_code == 200:
-                return resp
-            if resp.status_code in (429, 502, 503, 504):
-                sleep_s = attempt * base_backoff
-                print(f"[HTTP {resp.status_code}] Percobaan {attempt}/{max_retries}, tunggu {sleep_s}s...")
-                time.sleep(sleep_s)
-            else:
-                return None
-        except requests.exceptions.SSLError as e:
-            print(f"[SSL-ERR] Percobaan {attempt}/{max_retries} ({url}): {e}")
-            time.sleep(attempt * 2)
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-            print(f"[NET-ERR] Percobaan {attempt}/{max_retries} ({url}): {e}")
-            time.sleep(attempt * 2)
-    return None
+def indo_points(host, html, text, country):
+    pts, sig = 0, []
+    if host.endswith(".id"):
+        pts += 2
+        sig.append("TLD .id")
+    m = re.search(r'<html[^>]*\blang=["\']?([A-Za-z-]+)', html[:4000], re.I)
+    if m:
+        lang = m.group(1).lower()
+        if lang in ("id", "in") or lang.startswith("id-"):
+            pts += 2
+            sig.append("lang=id")
+    tokens = re.findall(r"[a-z]+", text.lower())[:3000]
+    if len(tokens) >= 40:
+        ratio = sum(1 for t in tokens if t in ID_STOPWORDS) / len(tokens)
+        if ratio >= 0.06:
+            pts += 3
+            sig.append(f"teks berbahasa Indonesia ({ratio:.2f})")
+        elif ratio >= 0.03:
+            pts += 1
+            sig.append(f"teks sebagian Indonesia ({ratio:.2f})")
+    if BANK_RE.search(text):
+        pts += 2
+        sig.append("bank/e-wallet/Rp")
+    if PHONE_RE.search(html):
+        pts += 1
+        sig.append("nomor HP Indonesia")
+    if country == "ID":
+        pts += 2
+        sig.append("IP berlokasi ID (APNIC RDAP)")
+    return pts, sig
 
 
-# ==============================================================================
-# 3. METODE 1: GOOGLE DORKING (GOOGLE CSE -> BING -> DUCKDUCKGO)
-# ==============================================================================
-def dork_google_cse(dork_query: str, api_key: str, cx: str, num: int = 10) -> set[str]:
-    found = set()
-    endpoint = "https://www.googleapis.com/customsearch/v1"
-    params = {"key": api_key, "cx": cx, "q": dork_query, "num": min(num, 10)}
-    resp = fetch_with_retry("GET", endpoint, max_retries=2, params=params)
-    if not resp:
-        return found
-    try:
-        payload = resp.json()
-        for item in payload.get("items", []):
-            norm = normalize_url(item.get("link", ""))
-            if norm:
-                found.add(norm)
-    except Exception as e:
-        print(f"[GOOGLE-CSE][ERR] Parse JSON: {e}")
-    return found
+# ----------------------------------------------------------------------------
+# Analisis satu domain
+# ----------------------------------------------------------------------------
+def analyze(host, hint_url, args):
+    res = {"host": host, "bucket": "invalid", "reason": "", "category": "", "score": 0,
+           "id_points": 0, "id_signals": [], "ips": [], "country": "", "title": "",
+           "final_url": "", "status": None, "ids": {}, "favicon": "", "evidence": "",
+           "redirect_hosts": [], "matched": []}
 
+    ips = [ip for ip in resolve(host) if is_public(ip)]
+    if not ips:
+        res["reason"] = "DNS tidak ter-resolve / IP non-publik"
+        return res
+    res["ips"] = ips
+    res["country"] = ip_country(ips[0])
 
-def dork_bing(dork_query: str, max_pages: int = 2) -> set[str]:
-    found = set()
-    for page in range(max_pages):
-        first = page * 10 + 1
-        url = f"https://www.bing.com/search?q={quote_plus(dork_query)}&first={first}"
-        resp = fetch_with_retry("GET", url, max_retries=2)
-        if not resp:
-            break
-        soup = BeautifulSoup(resp.text, "html.parser")
-        links = soup.select("li.b_algo h2 a")
-        if not links:
-            break
-        for a in links:
-            norm = normalize_url(a.get("href", ""))
-            if norm:
-                found.add(norm)
-        time.sleep(3.0)
-    return found
+    r, body, err = fetch(host, args.timeout, hint_url)
+    if r is None:
+        res["reason"] = f"tidak dapat diakses ({err})"
+        return res
 
+    res["status"] = r.status_code
+    res["final_url"] = r.url
+    final_host = (urlparse(r.url).hostname or "").lower()
+    chain = [urlparse(h.url).hostname for h in r.history] + [final_host]
+    res["redirect_hosts"] = sorted({norm_host(c) for c in chain if c and norm_host(c) and norm_host(c) != host})
 
-def dork_duckduckgo(dork_query: str, max_pages: int = 2) -> set[str]:
-    found = set()
-    url = "https://html.duckduckgo.com/html/"
-    for page in range(max_pages):
-        data = {"q": dork_query, "s": str(page * 30)}
-        resp = fetch_with_retry("POST", url, max_retries=1, data=data)
-        if not resp:
-            break
-        soup = BeautifulSoup(resp.text, "html.parser")
-        links = soup.select("a.result__a")
-        if not links:
-            break
-        for a in links:
-            norm = normalize_url(a.get("href", ""))
-            if norm:
-                found.add(norm)
-        time.sleep(3.0)
-    return found
+    if any(m in final_host for m in BLOCK_PAGE_MARKERS):
+        res["reason"] = "sudah diblokir (dialihkan ke halaman Internet Positif)"
+        return res
 
+    html = decode_body(r, body)
+    low = html.lower()
+    tm = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
+    title = re.sub(r"\s+", " ", htmllib.unescape(tm.group(1))).strip()[:150] if tm else ""
+    res["title"] = title
+    text = html_to_text(html)
 
-def run_google_dorking(dorks: list[str], google_api_key: str = "", google_cx: str = "") -> set[str]:
-    collected = set()
-    for dork in dorks:
-        print(f"[DORK] Menjalankan: {dork}")
-        if google_api_key and google_cx:
-            res = dork_google_cse(dork, google_api_key, google_cx)
+    if "internet positif" in low or "situs ini diblokir" in low:
+        res["reason"] = "sudah diblokir (halaman pemblokiran terdeteksi)"
+        return res
+
+    waf = any(m in low for m in WAF_MARKERS)
+    host_has_kw = any(k in host for k in DEFAULT_KEYWORDS)
+    if r.status_code in (403, 429, 503) and waf:
+        if host_has_kw:
+            res["bucket"], res["reason"] = "review", "terproteksi WAF/Cloudflare, nama domain mencurigakan - tinjau manual (browser)"
         else:
-            res = dork_bing(dork, max_pages=2)
-            if not res:
-                print(f"[DORK] Fallback ke DuckDuckGo untuk: {dork}")
-                res = dork_duckduckgo(dork, max_pages=1)
-        print(f"[DORK] Ditemukan {len(res)} kandidat dari dork ini.")
-        collected.update(res)
-    return collected
+            res["reason"] = "terproteksi WAF/Cloudflare, tidak bisa dianalisis otomatis"
+        return res
+    if r.status_code >= 400:
+        res["reason"] = f"HTTP {r.status_code}"
+        return res
+    if len(text) < 120 or any(m in low for m in PARKED_MARKERS):
+        if host_has_kw and len(text) < 120:
+            res["bucket"], res["reason"] = "review", "halaman hampir kosong (kemungkinan dirender JS) - gunakan --screenshot / tinjau manual"
+        else:
+            res["reason"] = "parkir / kosong"
+        return res
 
+    cat, score, matched = classify(title, text)
+    res.update({"category": cat or "", "score": score, "matched": matched})
+    pts, sig = indo_points(host, html, text, res["country"])
+    res["id_points"], res["id_signals"] = pts, sig
 
-# ==============================================================================
-# 4. METODE 2: CERTIFICATE TRANSPARENCY LOGS (crt.sh)
-# ==============================================================================
-def run_ct_logs(patterns: list[str]) -> set[str]:
-    collected = set()
-    for pattern in patterns:
-        print(f"[CT-LOGS] Query crt.sh untuk pattern: {pattern}")
-        url = f"https://crt.sh/?q={quote_plus(pattern)}&output=json"
-        resp = fetch_with_retry("GET", url, max_retries=3, timeout=CT_TIMEOUT, base_backoff=12)
-        if not resp:
-            print(f"[CT-LOGS] Lewati pattern {pattern} (gagal ambil data).")
-            time.sleep(6.0)
-            continue
+    if not cat or score < args.min_score:
+        res["reason"] = f"konten tidak terindikasi ilegal (skor {score} < {args.min_score})"
+        return res
+    if pts < args.min_id:
+        res["reason"] = f"terindikasi {cat} tetapi bukan situs Indonesia (skor ID {pts} < {args.min_id})"
+        return res
 
-        try:
-            entries = resp.json()
-            before_count = len(collected)
-            for entry in entries:
-                name_value = entry.get("name_value", "")
-                for line in name_value.splitlines():
-                    domain = line.strip().lstrip("*.")
-                    norm = normalize_url(domain)
-                    if norm:
-                        collected.add(norm)
-            print(f"[CT-LOGS] +{len(collected) - before_count} domain unik dari {pattern}")
-        except json.JSONDecodeError:
-            print(f"[CT-LOGS] Respons bukan JSON valid untuk {pattern}.")
-        except Exception as e:
-            print(f"[CT-LOGS][ERR] {pattern}: {e}")
+    # Identitas bersama untuk clustering
+    res["ids"] = {
+        "ga": sorted(set(GA_RE.findall(html))),
+        "wa": sorted({n.lstrip("+") for n in WA_RE.findall(html)}),
+        "tg": sorted({t.lower() for t in TG_RE.findall(html) if t.lower() not in ("share", "joinchat")}),
+    }
+    res["favicon"] = get_favicon_hash(r.url, html)
 
-        time.sleep(6.0)
-    return collected
+    if host.endswith(GOV_EDU_SUFFIX):
+        res["bucket"], res["reason"] = "review", "domain pemerintah/pendidikan - kemungkinan situs sah yang diretas (SEO poisoning); laporkan ke pemilik situs & BSSN, bukan takedown domain"
+    elif cat.startswith("pinjol"):
+        res["bucket"], res["reason"] = "review", "pinjol: cek dulu izin di OJK sebelum dilaporkan"
+    else:
+        res["bucket"], res["reason"] = "valid", "hidup + terindikasi ilegal + asal Indonesia"
 
-
-# ==============================================================================
-# 5. METODE 3: INFRASTRUCTURE PIVOTING (IP / REVERSE IP)
-# ==============================================================================
-def resolve_ipv4(domain: str) -> str | None:
-    root_host = domain.split("/", 1)[0]
+    # Simpan bukti
     try:
-        return socket.gethostbyname(root_host)
-    except Exception:
-        return None
+        edir = os.path.join(args.evidence_dir, host)
+        os.makedirs(edir, exist_ok=True)
+        with open(os.path.join(edir, "page.html"), "wb") as f:
+            f.write(body)
+        meta = {"host": host, "url": r.url, "status": r.status_code,
+                "fetched_at_utc": dt.datetime.utcnow().isoformat() + "Z",
+                "sha256": hashlib.sha256(body).hexdigest(), "ips": ips,
+                "ip_country": res["country"], "headers": dict(r.headers),
+                "redirect_chain": [h.url for h in r.history] + [r.url],
+                "category": cat, "score": score, "matched": matched,
+                "id_signals": sig, "ids": res["ids"], "favicon_hash": res["favicon"]}
+        with open(os.path.join(edir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        res["evidence"] = edir
+    except OSError as e:
+        log(f"gagal simpan bukti {host}: {e}")
+    return res
 
 
-def reverse_ip_hackertarget(ip_addr: str) -> set[str]:
-    found = set()
-    url = f"https://api.hackertarget.com/reverseiplookup/?q={quote_plus(ip_addr)}"
-    resp = fetch_with_retry("GET", url, max_retries=2, timeout=REQUEST_TIMEOUT, base_backoff=5)
-    if not resp:
-        return found
-
-    body = resp.text.strip()
-    if not body or "API count exceeded" in body or "error" in body.lower():
-        return found
-
-    lines = [line.strip().split(",")[0] for line in body.splitlines() if line.strip()]
-    # Jika satu IP memiliki terlalu banyak domain, kemungkinan besar shared hosting / CDN umum
-    if len(lines) > MAX_DOMAINS_PER_IP:
-        print(f"[PIVOT] Skip IP {ip_addr} karena terlalu banyak domain ({len(lines)} > {MAX_DOMAINS_PER_IP}, kemungkinan CDN/shared hosting).")
-        return found
-
-    for host in lines:
-        norm = normalize_url(host)
-        if norm:
-            found.add(norm)
-    return found
-
-
-def run_infrastructure_pivoting(seed_domains: set[str], max_seeds: int = 15) -> set[str]:
-    collected = set()
-    ip_to_domains: dict[str, list[str]] = {}
-
-    root_hosts = sorted({d.split("/", 1)[0] for d in seed_domains})[:max_seeds]
-    print(f"[PIVOT] Memetakan IP untuk {len(root_hosts)} seed host...")
-
-    for host in root_hosts:
-        ip = resolve_ipv4(host)
-        if ip:
-            ip_to_domains.setdefault(ip, []).append(host)
-
-    print(f"[PIVOT] Ditemukan {len(ip_to_domains)} IP unik.")
-    for ip, hosts in ip_to_domains.items():
-        print(f"[PIVOT] Reverse IP {ip} (dari {hosts[0]})...")
-        related = reverse_ip_hackertarget(ip)
-        print(f"[PIVOT] Ditemukan {len(related)} domain terkait di IP {ip}.")
-        collected.update(related)
-        time.sleep(3.0)
-
-    return collected
-
-
-# ==============================================================================
-# 6. VERIFIKASI & PENYARINGAN OTOMATIS KONTEN INDONESIA
-# ==============================================================================
-def build_candidate_urls(entry: str) -> list[str]:
-    entry = entry.strip()
-    if not entry:
-        return []
-    if entry.startswith(("http://", "https://")):
-        return [entry]
-    return [f"https://{entry}", f"http://{entry}"]
-
-
-def extract_page_content(html: str) -> tuple[str, str]:
-    soup = BeautifulSoup(html, "html.parser")
-    meta_parts = []
-    for meta in soup.find_all("meta"):
-        content = (meta.get("content") or "").strip()
-        if content:
-            meta_parts.append(content)
-
-    for tag in soup(["script", "style", "noscript"]):
-        tag.decompose()
-
-    title = (soup.title.string or "").strip().lower() if soup.title and soup.title.string else ""
-    body_text = " ".join(soup.get_text(" ", strip=True).lower().split())
-    meta_text = " ".join(meta_parts).lower()
-    combined = f"{title} {meta_text} {body_text}".strip()
-    return title, combined
-
-
-def count_id_scam_hits(combined_text: str) -> int:
-    hits = 0
-    for kw in ID_SCAM_KEYWORDS:
-        if kw in combined_text:
-            hits += 1
-    for word in SHORT_WORD_KEYWORDS:
-        if re.search(rf"\b{re.escape(word)}\b", combined_text):
-            hits += 1
-    return hits
-
-
-def evaluate_candidate(entry: str) -> tuple[bool, str, str]:
-    """
-    Mengembalikan: (is_valid_id_target, entry, alasan)
-    """
-    urls = build_candidate_urls(entry)
-    if not urls:
-        return False, entry, "kosong"
-
-    last_reason = "tidak_dapat_diakses"
-
-    for url in urls:
-        try:
-            resp = requests.get(
-                url,
-                headers=HEADERS,
-                timeout=VERIFY_TIMEOUT,
-                verify=SSL_VERIFY,
-                proxies=PROXIES,
-                allow_redirects=True,
-            )
-            if resp.status_code >= 400:
-                last_reason = f"http_{resp.status_code}"
-                continue
-
-            final_host = (urlparse(resp.url).hostname or "").lower()
-            if not is_valid_host(final_host):
-                last_reason = f"redirect_blokir_atau_tidak_valid({final_host})"
-                continue
-
-            title, combined = extract_page_content(resp.text)
-            if len(combined.strip()) < 25:
-                last_reason = "konten_terlalu_pendek"
-                continue
-
-            if any(phrase in combined for phrase in DEAD_PAGE_PHRASES) and len(combined) < 250:
-                last_reason = "halaman_error_atau_parkir"
-                continue
-
-            foreign_kw_hits = sum(1 for kw in FOREIGN_REJECT_KEYWORDS if kw in combined)
-            has_foreign_script = bool(FOREIGN_SCRIPT_REGEX.search(f"{title} {combined[:2000]}"))
-            id_hits = count_id_scam_hits(combined)
-
-            # Tolak jika mengandung skrip bahasa asing (Jepang/Mandarin/Korea/dll.) atau keyword judol asing tanpa indikasi ID
-            if (has_foreign_script or foreign_kw_hits >= 1) and id_hits == 0:
-                return False, entry, f"situs_asing(script={has_foreign_script},foreign_kw={foreign_kw_hits})"
-
-            # Jika domain institusi .go.id / .ac.id / .sch.id dan tidak ada indikasi konten judol/penipuan -> sudah bersih/normal
-            if final_host.endswith((".go.id", ".ac.id", ".sch.id")) and id_hits == 0:
-                return False, entry, "institusi_sudah_normal_bukan_web_ilegal"
-
-            # Wajib ada minimal 1 indikator keyword target Indonesia
-            if id_hits >= 1:
-                return True, entry, f"valid_id_target(hits={id_hits},final_url={resp.url})"
-
-            return False, entry, "tidak_ada_indikasi_konten_ilegal_indonesia"
-
-        except requests.exceptions.Timeout:
-            last_reason = "timeout"
-        except requests.exceptions.ConnectionError:
-            last_reason = "connection_error"
-        except Exception as e:
-            last_reason = f"error:{type(e).__name__}"
-
-    return False, entry, last_reason
-
-
-def verify_and_filter_candidates(candidates: set[str]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    valid_list: list[tuple[str, str]] = []
-    rejected_list: list[tuple[str, str]] = []
-
-    ordered = sorted(candidates)
-    print(f"[VERIFY] Memverifikasi {len(ordered)} kandidat secara otomatis...")
-
-    with ThreadPoolExecutor(max_workers=VERIFY_WORKERS) as executor:
-        futures = {executor.submit(evaluate_candidate, item): item for item in ordered}
+def analyze_many(cands, args):
+    results = {}
+    with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        futs = {ex.submit(analyze, h, hint, args): h for h, hint in cands.items()}
         done = 0
-        for future in as_completed(futures):
+        for fut in cf.as_completed(futs):
+            h = futs[fut]
+            try:
+                results[h] = fut.result()
+            except Exception as e:
+                results[h] = {"host": h, "bucket": "invalid", "reason": f"error internal: {type(e).__name__}",
+                              "category": "", "score": 0, "id_points": 0, "ips": [], "country": "",
+                              "title": "", "final_url": "", "ids": {}, "favicon": "", "evidence": "",
+                              "redirect_hosts": [], "id_signals": [], "matched": [], "status": None}
             done += 1
-            is_valid, entry, reason = future.result()
-            if is_valid:
-                valid_list.append((entry, reason))
-            else:
-                rejected_list.append((entry, reason))
-            if done % 100 == 0 or done == len(ordered):
-                print(f"[VERIFY] Progress {done}/{len(ordered)} | Valid ID: {len(valid_list)} | Ditolak: {len(rejected_list)}")
-
-    valid_list.sort(key=lambda x: x[0])
-    rejected_list.sort(key=lambda x: x[0])
-    return valid_list, rejected_list
+            if done % 25 == 0 or done == len(futs):
+                log(f"analisis {done}/{len(futs)}")
+    return results
 
 
-# ==============================================================================
-# 7. EKSEKUSI UTAMA (HUNTER + VERIFIER -> result.txt)
-# ==============================================================================
+# ----------------------------------------------------------------------------
+# Pivot (infrastructure pivoting)
+# ----------------------------------------------------------------------------
+def pivot(valid_results, urlscan_key, shodan_key):
+    new = {}
+    headers = {"API-Key": urlscan_key} if urlscan_key else {}
+    seen_ip, seen_fav = set(), set()
+    for res in valid_results:
+        for rh in res.get("redirect_hosts", []):          # domain tujuan redirect
+            new.setdefault(rh, None)
+        # Pivot IP hanya jika IP berlokasi ID (menghindari IP CDN bersama)
+        for ip in res.get("ips", [])[:1]:
+            if res.get("country") == "ID" and ip not in seen_ip:
+                seen_ip.add(ip)
+                try:
+                    r = SESSION.get("https://urlscan.io/api/v1/search/",
+                                    params={"q": f'page.ip:"{ip}"', "size": 100}, headers=headers, timeout=30)
+                    if r.status_code == 200:
+                        for it in r.json().get("results", []):
+                            h = norm_host(it.get("page", {}).get("domain", ""))
+                            if h:
+                                new.setdefault(h, None)
+                except Exception:
+                    pass
+                time.sleep(2)
+        fav = res.get("favicon")
+        if shodan_key and fav and fav not in seen_fav:
+            seen_fav.add(fav)
+            try:
+                r = SESSION.get("https://api.shodan.io/shodan/host/search",
+                                params={"key": shodan_key, "query": f"http.favicon.hash:{fav}"}, timeout=40)
+                if r.status_code == 200:
+                    for m in r.json().get("matches", []):
+                        for hn in (m.get("hostnames") or []) + (m.get("domains") or []):
+                            h = norm_host(hn)
+                            if h:
+                                new.setdefault(h, None)
+            except Exception:
+                pass
+            time.sleep(1)
+    log(f"pivot menghasilkan {len(new)} kandidat baru")
+    return new
+
+
+# ----------------------------------------------------------------------------
+# Clustering jaringan operator
+# ----------------------------------------------------------------------------
+def build_clusters(results):
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    key_hosts = defaultdict(list)
+    for res in results:
+        h = res["host"]
+        find(h)
+        for g in res["ids"].get("ga", []):
+            key_hosts[f"GA:{g}"].append(h)
+        for w in res["ids"].get("wa", []):
+            key_hosts[f"WA:{w}"].append(h)
+        for t in res["ids"].get("tg", []):
+            key_hosts[f"TG:{t}"].append(h)
+        if res.get("favicon"):
+            key_hosts[f"FAV:{res['favicon']}"].append(h)
+        for rh in res.get("redirect_hosts", []):
+            key_hosts[f"REDIR:{rh}"].append(h)
+        if res.get("country") == "ID" and res.get("ips"):
+            key_hosts[f"IP:{res['ips'][0]}"].append(h)
+
+    for hosts in key_hosts.values():
+        for other in hosts[1:]:
+            union(hosts[0], other)
+
+    groups = defaultdict(list)
+    for res in results:
+        groups[find(res["host"])].append(res["host"])
+    clusters = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        shared = sorted(k for k, hs in key_hosts.items() if len(set(hs) & set(members)) >= 2)
+        clusters.append((sorted(members), shared))
+    clusters.sort(key=lambda c: -len(c[0]))
+    return clusters
+
+
+# ----------------------------------------------------------------------------
+# Screenshot (opsional)
+# ----------------------------------------------------------------------------
+def take_screenshots(results, evidence_dir):
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        log("Playwright belum terpasang, screenshot dilewati (pip install playwright && playwright install chromium)")
+        return
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        ctx = browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 900})
+        for res in results:
+            url = res.get("final_url") or f"http://{res['host']}/"
+            page = ctx.new_page()
+            try:
+                page.goto(url, timeout=25000, wait_until="load")
+                d = os.path.join(evidence_dir, res["host"])
+                os.makedirs(d, exist_ok=True)
+                page.screenshot(path=os.path.join(d, "screenshot.png"), full_page=False)
+            except Exception as e:
+                log(f"screenshot gagal {res['host']}: {type(e).__name__}")
+            finally:
+                page.close()
+        browser.close()
+
+
+# ----------------------------------------------------------------------------
+# Laporan
+# ----------------------------------------------------------------------------
+def write_report(path, all_results, clusters, args):
+    valid = sorted((r for r in all_results if r["bucket"] == "valid"), key=lambda r: -r["score"])
+    review = sorted((r for r in all_results if r["bucket"] == "review"), key=lambda r: -r["score"])
+    invalid = sorted((r for r in all_results if r["bucket"] == "invalid"), key=lambda r: r["host"])
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    with open(path, "w", encoding="utf-8") as f:
+        w = f.write
+        w(f"# hunter.py - hasil hunting situs ilegal Indonesia\n# dibuat   : {now}\n")
+        w(f"# total    : {len(all_results)} domain dianalisis | VALID {len(valid)} | "
+          f"TINJAU MANUAL {len(review)} | TIDAK VALID {len(invalid)}\n")
+        w("# catatan  : hasil otomatis = bahan tinjauan. Verifikasi manual (buka halaman/screenshot) sebelum melapor.\n\n")
+
+        w("=" * 78 + "\n[1] DAFTAR URL VALID (hidup + terindikasi ilegal + asal Indonesia)\n" + "=" * 78 + "\n")
+        for r in valid:
+            w(f"{r['final_url'] or 'http://' + r['host']}\n")
+
+        w("\n" + "=" * 78 + "\n[2] DETAIL VALID\n" + "=" * 78 + "\n")
+        w("domain | kategori | skor | skor_ID | negara_IP | IP | judul | bukti\n")
+        for r in valid:
+            w(f"{r['host']} | {r['category']} | {r['score']} | {r['id_points']} | {r['country'] or '-'} | "
+              f"{','.join(r['ips'][:2])} | {r['title']} | {r['evidence']}\n")
+            w(f"    kata kunci: {', '.join(r['matched'])}\n")
+            w(f"    sinyal Indonesia: {', '.join(r['id_signals'])}\n")
+
+        w("\n" + "=" * 78 + "\n[3] PERLU TINJAUAN MANUAL\n" + "=" * 78 + "\n")
+        for r in review:
+            w(f"{r['host']} | {r['category'] or '-'} | skor {r['score']} | {r['reason']}\n")
+
+        w("\n" + "=" * 78 + "\n[4] KLASTER JARINGAN OPERATOR (prioritaskan klaster terbesar)\n" + "=" * 78 + "\n")
+        if not clusters:
+            w("(tidak ada klaster)\n")
+        for i, (members, shared) in enumerate(clusters, 1):
+            w(f"Klaster {i}: {len(members)} domain\n    anggota : {', '.join(members)}\n")
+            w(f"    pengait : {', '.join(shared[:10])}\n")
+
+        w("\n" + "=" * 78 + "\n[5] TIDAK VALID (domain | alasan)\n" + "=" * 78 + "\n")
+        for r in invalid:
+            w(f"{r['host']} | {r['reason']}\n")
+    log(f"laporan ditulis ke {path}")
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def parse_args():
+    ap = argparse.ArgumentParser(description="Hunter situs ilegal Indonesia (OSINT pasif) untuk Komdigi")
+    ap.add_argument("--keywords", nargs="+", default=DEFAULT_KEYWORDS, help="kata kunci untuk crt.sh/urlscan/filter NRD")
+    ap.add_argument("--dork", action="append", default=[], help="dork tambahan untuk Google CSE (bisa diulang)")
+    ap.add_argument("--seeds", help="file berisi domain/URL kandidat (satu per baris)")
+    ap.add_argument("--nrd-file", help="feed newly registered domains; disaring dengan --keywords")
+    ap.add_argument("--blocked-file", help="daftar domain yang sudah diblokir (dilewati)")
+    ap.add_argument("--out", default="result.txt")
+    ap.add_argument("--evidence-dir", default="evidence")
+    ap.add_argument("--workers", type=int, default=20)
+    ap.add_argument("--timeout", type=int, default=12)
+    ap.add_argument("--depth", type=int, default=1, help="jumlah putaran pivot (0 = tanpa pivot)")
+    ap.add_argument("--min-score", type=int, default=8, help="skor minimal klasifikasi ilegal")
+    ap.add_argument("--min-id", type=int, default=3, help="skor minimal 'asal Indonesia'")
+    ap.add_argument("--max-per-keyword", type=int, default=300)
+    ap.add_argument("--max-domains", type=int, default=5000)
+    ap.add_argument("--no-crtsh", action="store_true")
+    ap.add_argument("--no-urlscan", action="store_true")
+    ap.add_argument("--screenshot", action="store_true", help="ambil screenshot untuk domain valid (butuh playwright)")
+    return ap.parse_args()
+
+
 def main():
-    dork_queries = [
-        'intitle:"slot gacor" OR intitle:"maxwin"',
-        'inurl:daftar intext:"deposit pulsa"',
-        'intext:"deposit dana" "rtp live" OR "slot gacor"',
-        'intext:"situs toto" OR intext:"bandar togel" "deposit"',
-        'intext:"klaim dana kaget" OR intext:"cek bansos" -site:go.id',
-        'site:.ac.id intext:"slot gacor" OR intext:"maxwin"',
-        'site:.go.id inurl:slot OR inurl:gacor',
-    ]
+    args = parse_args()
+    urlscan_key = os.getenv("URLSCAN_API_KEY", "")
+    shodan_key = os.getenv("SHODAN_API_KEY", "")
+    kws = [k.lower() for k in args.keywords]
 
-    ct_patterns = [
-        "%gacor88%",
-        "%slotmaxwin%",
-        "%rtplive%",
-        "%sittoto%",
-        "%danakaget%",
-    ]
+    blocked = set()
+    if args.blocked_file:
+        blocked = set(src_file(args.blocked_file).keys())
 
-    google_api_key = os.getenv("GOOGLE_CSE_API_KEY", "").strip()
-    google_cx = os.getenv("GOOGLE_CSE_CX", "").strip()
+    cands = {}
+    if not args.no_crtsh:
+        cands.update(src_crtsh(kws, args.max_per_keyword))
+    if not args.no_urlscan:
+        cands.update(src_urlscan(kws, urlscan_key))
+    for h, u in src_google(DEFAULT_DORKS + args.dork, os.getenv("GOOGLE_API_KEY"), os.getenv("GOOGLE_CX")).items():
+        cands.setdefault(h, u)
+    if args.seeds:
+        cands.update(src_file(args.seeds))
+    if args.nrd_file:
+        cands.update(src_file(args.nrd_file, keywords=kws))
 
-    print(f"[INIT] SSL_VERIFY={SSL_VERIFY} | PROXY={'SET' if PROXY_URL else 'NONE'}")
+    cands = {h: u for h, u in cands.items() if h not in blocked}
+    if len(cands) > args.max_domains:
+        log(f"kandidat dibatasi {args.max_domains} dari {len(cands)}")
+        cands = dict(list(cands.items())[:args.max_domains])
+    log(f"total kandidat awal: {len(cands)}")
 
-    # 1. Hunting
-    candidates: set[str] = set()
-    candidates.update(run_google_dorking(dork_queries, google_api_key, google_cx))
-    candidates.update(run_ct_logs(ct_patterns))
+    all_results = {}
+    try:
+        for rnd in range(args.depth + 1):
+            todo = {h: u for h, u in cands.items() if h not in all_results and h not in blocked}
+            if not todo:
+                break
+            log(f"putaran {rnd}: menganalisis {len(todo)} domain")
+            all_results.update(analyze_many(todo, args))
+            if rnd == args.depth:
+                break
+            confirmed = [r for r in all_results.values() if r["bucket"] == "valid"]
+            if not confirmed:
+                break
+            for h, u in pivot(confirmed, urlscan_key, shodan_key).items():
+                if h not in blocked:
+                    cands.setdefault(h, u)
+    except KeyboardInterrupt:
+        log("dihentikan pengguna, menulis hasil sementara...")
 
-    seeds = set(candidates)
-    candidates.update(run_infrastructure_pivoting(seeds, max_seeds=15))
-    print(f"[HUNT] Total kandidat unik terkumpul sebelum verifikasi: {len(candidates)}")
+    results = list(all_results.values())
+    shown = [r for r in results if r["bucket"] in ("valid", "review")]
+    if args.screenshot:
+        take_screenshots(shown, args.evidence_dir)
+    clusters = build_clusters([r for r in results if r["bucket"] == "valid"])
+    write_report(args.out, results, clusters, args)
 
-    # 2. Verifikasi & penyaringan otomatis
-    valid_items, rejected_items = verify_and_filter_candidates(candidates)
-
-    existing_valid = load_existing_lines(OUTPUT_FILE)
-    new_valid_count = 0
-
-    with open(OUTPUT_FILE, "a", encoding="utf-8") as f_out:
-        for entry, reason in valid_items:
-            if entry not in existing_valid:
-                f_out.write(f"{entry}\n")
-                existing_valid.add(entry)
-                new_valid_count += 1
-
-    with open(REJECTED_LOG_FILE, "w", encoding="utf-8") as f_rej:
-        for entry, reason in rejected_items:
-            f_rej.write(f"{entry}\t# {reason}\n")
-
-    print("[DONE]")
-    print(f"  - Entri baru valid Indonesia ditambahkan ke {OUTPUT_FILE} : {new_valid_count}")
-    print(f"  - Total entri unik di {OUTPUT_FILE}                        : {len(existing_valid)}")
-    print(f"  - Entri tereliminasi (mati/asing/sudah bersih) di {REJECTED_LOG_FILE}: {len(rejected_items)}")
+    v = sum(r["bucket"] == "valid" for r in results)
+    rv = sum(r["bucket"] == "review" for r in results)
+    log(f"selesai: valid={v} tinjau-manual={rv} tidak-valid={len(results) - v - rv}")
 
 
 if __name__ == "__main__":

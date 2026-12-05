@@ -384,6 +384,11 @@ def cmd_scan(args):
     if not hosts:
         sys.exit("Tidak ada kandidat. Berikan --result-file atau --urls-file.")
     log(f"{len(hosts)} host unik akan diproses lewat dnsx + httpx")
+    log(f"dnsx binary  : {shutil.which('dnsx') or 'TIDAK DITEMUKAN di PATH'}")
+    log(f"httpx binary : {shutil.which('httpx') or 'TIDAK DITEMUKAN di PATH'}")
+    sample = sorted(hosts)[:3]
+    log(f"contoh host  : {sample}")
+
     tmp = tempfile.mkdtemp(prefix="p303_")
     hosts_path = os.path.join(tmp, "hosts.txt")
     with open(hosts_path, "w", encoding="utf-8") as f:
@@ -394,14 +399,21 @@ def cmd_scan(args):
     dnsx_resolve(hosts_path, alive_path, rate=args.rate)
     alive_hosts = [clean_host(h) for h in open(alive_path, encoding="utf-8", errors="ignore") if h.strip()]
     alive_hosts = sorted({h for h in alive_hosts if h})
-    log(f"dnsx: {len(alive_hosts)} host hidup dari {len(hosts)}")
+    log(f"dnsx: {len(alive_hosts)} host hidup dari {len(hosts)} (contoh: {alive_hosts[:3]})")
     with open(alive_path, "w", encoding="utf-8") as f:
         f.write("\n".join(alive_hosts))
+
+    if not alive_hosts:
+        log("STOP: dnsx tidak meloloskan satupun host. Tidak lanjut ke httpx.")
+        log(f"File mentah disimpan di {tmp} untuk didiagnosis (tidak dihapus karena hasil kosong).")
+        log("Coba jalankan manual: dnsx -l " + hosts_path + " -silent -a -resp-only")
+        db = open_scan_db(args.out)
+        return
 
     log("menjalankan httpx (status, judul, tech, favicon hash)...")
     jsonl_path = os.path.join(tmp, "httpx.jsonl")
     rows = httpx_probe(alive_path, jsonl_path, rate=args.rate, threads=args.threads)
-    log(f"httpx: {len(rows)} host merespons HTTP")
+    log(f"httpx: {len(rows)} host merespons HTTP (dari {len(alive_hosts)} yang dicoba)")
 
     db = open_scan_db(args.out)
     n_live = 0
@@ -417,7 +429,11 @@ def cmd_scan(args):
                    (host, root_of(host), alive, status, r.get("title", ""), str(r.get("favicon", "")),
                     r.get("webserver", ""), ",".join(r.get("tech", []) or []),
                     ",".join(r.get("a", []) or []), time.time()))
-    shutil.rmtree(tmp, ignore_errors=True)
+    if n_live == 0:
+        log(f"STOP: httpx juga tidak menghasilkan apa pun. File mentah disimpan di {tmp} untuk didiagnosis.")
+        log(f"Coba jalankan manual: httpx -l {alive_path} -silent -json -status-code | head")
+    else:
+        shutil.rmtree(tmp, ignore_errors=True)
     log(f"selesai: {n_live} host hidup tercatat -> {args.out}")
 
 
